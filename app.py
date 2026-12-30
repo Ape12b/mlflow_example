@@ -2,97 +2,84 @@
 # P. Cortez, A. Cerdeira, F. Almeida, T. Matos and J. Reis.
 # Modeling wine preferences by data mining from physicochemical properties. In Decision Support Systems, Elsevier, 47(4):547-553, 2009.
 
-import os
-import warnings
-import sys
-
-import pandas as pd
-import numpy as np
-from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
-from sklearn.model_selection import train_test_split
-from sklearn.linear_model import ElasticNet
-from urllib.parse import urlparse
-import mlflow
-from mlflow.models import infer_signature
-import mlflow.sklearn
-
+import argparse
 import logging
+from urllib.parse import urlparse
 
-logging.basicConfig(level=logging.WARN)
+import mlflow
+import mlflow.sklearn
+from mlflow.models import infer_signature
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import ElasticNet
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import train_test_split
+
 logger = logging.getLogger(__name__)
+DEFAULT_DATA = "https://raw.githubusercontent.com/mlflow/mlflow/master/tests/datasets/winequality-red.csv"
 
 
 def eval_metrics(actual, pred):
-    rmse = np.sqrt(mean_squared_error(actual, pred))
-    mae = mean_absolute_error(actual, pred)
-    r2 = r2_score(actual, pred)
-    return rmse, mae, r2
+    return (
+        np.sqrt(mean_squared_error(actual, pred)),
+        mean_absolute_error(actual, pred),
+        r2_score(actual, pred),
+    )
+
+
+def train(data, alpha=0.5, l1_ratio=0.5):
+    """Fit and return one experiment with a deterministic, held-out split."""
+    if "quality" not in data or data.empty:
+        raise ValueError("Expected a non-empty dataset with a quality target column.")
+    if alpha < 0 or not 0 <= l1_ratio <= 1:
+        raise ValueError("alpha must be nonnegative and l1_ratio between zero and one")
+    features = data.drop(columns=["quality"])
+    target = data["quality"]
+    train_x, test_x, train_y, test_y = train_test_split(
+        features, target, test_size=0.25, random_state=40
+    )
+    model = ElasticNet(alpha=alpha, l1_ratio=l1_ratio, random_state=42)
+    model.fit(train_x, train_y)
+    rmse, mae, r2 = eval_metrics(test_y, model.predict(test_x))
+    return model, train_x, {"rmse": float(rmse), "mae": float(mae), "r2": float(r2)}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Run the wine-quality MLflow example")
+    parser.add_argument("alpha", type=float, nargs="?", default=0.5)
+    parser.add_argument("l1_ratio", type=float, nargs="?", default=0.5)
+    parser.add_argument("--data", default=DEFAULT_DATA, help="Local or HTTPS semicolon-separated CSV")
+    parser.add_argument("--tracking-uri", help="Optional override; otherwise use MLflow configuration")
+    parser.add_argument("--register-model", help="Opt-in registered model name for compatible backends")
+    args = parser.parse_args(argv)
+
+    # Select tracking before starting the run; no hard-coded external host.
+    if args.tracking_uri:
+        mlflow.set_tracking_uri(args.tracking_uri)
+    scheme = urlparse(mlflow.get_tracking_uri()).scheme
+    if args.register_model and scheme in ("", "file"):
+        parser.error("Model registration requires a registry-capable MLflow backend")
+    try:
+        data = pd.read_csv(args.data, sep=";")
+    except Exception:
+        logger.exception("Unable to load wine-quality CSV")
+        raise
+    model, train_x, metrics = train(data, args.alpha, args.l1_ratio)
+    with mlflow.start_run():
+        mlflow.log_param("alpha", args.alpha)
+        mlflow.log_param("l1_ratio", args.l1_ratio)
+        mlflow.log_param("split_seed", 40)
+        mlflow.log_param("source_rows", len(data))
+        for key, value in metrics.items():
+            mlflow.log_metric(key, value)
+        signature = infer_signature(train_x, model.predict(train_x))
+        log_kwargs = {"signature": signature}
+        if args.register_model:
+            log_kwargs["registered_model_name"] = args.register_model
+        mlflow.sklearn.log_model(model, "model", **log_kwargs)
+    print(metrics)
+    return metrics
 
 
 if __name__ == "__main__":
-    warnings.filterwarnings("ignore")
-    np.random.seed(40)
-
-    # Read the wine-quality csv file from the URL
-    csv_url = (
-        "https://raw.githubusercontent.com/mlflow/mlflow/master/tests/datasets/winequality-red.csv"
-    )
-    try:
-        data = pd.read_csv(csv_url, sep=";")
-    except Exception as e:
-        logger.exception(
-            "Unable to download training & test CSV, check your internet connection. Error: %s", e
-        )
-
-    # Split the data into training and test sets. (0.75, 0.25) split.
-    train, test = train_test_split(data)
-
-    # The predicted column is "quality" which is a scalar from [3, 9]
-    train_x = train.drop(["quality"], axis=1)
-    test_x = test.drop(["quality"], axis=1)
-    train_y = train[["quality"]]
-    test_y = test[["quality"]]
-
-    alpha = float(sys.argv[1]) if len(sys.argv) > 1 else 0.5
-    l1_ratio = float(sys.argv[2]) if len(sys.argv) > 2 else 0.5
-
-    with mlflow.start_run():
-        lr = ElasticNet(alpha=alpha, l1_ratio=l1_ratio, random_state=42)
-        lr.fit(train_x, train_y)
-
-        predicted_qualities = lr.predict(test_x)
-
-        (rmse, mae, r2) = eval_metrics(test_y, predicted_qualities)
-
-        print("Elasticnet model (alpha={:f}, l1_ratio={:f}):".format(alpha, l1_ratio))
-        print("  RMSE: %s" % rmse)
-        print("  MAE: %s" % mae)
-        print("  R2: %s" % r2)
-
-        mlflow.log_param("alpha", alpha)
-        mlflow.log_param("l1_ratio", l1_ratio)
-        mlflow.log_metric("rmse", rmse)
-        mlflow.log_metric("r2", r2)
-        mlflow.log_metric("mae", mae)
-
-        predictions = lr.predict(train_x)
-        signature = infer_signature(train_x, predictions)
-
-        ## For Remote server only(DAGShub)
-
-        remote_server_uri="https://dagshub.com/apri4u/mlflow_example.mlflow"
-        mlflow.set_tracking_uri(remote_server_uri)
-
-        tracking_url_type_store = urlparse(mlflow.get_tracking_uri()).scheme
-
-        # Model registry does not work with file store
-        if tracking_url_type_store != "file":
-            # Register the model
-            # There are other ways to use the Model Registry, which depends on the use case,
-            # please refer to the doc for more information:
-            # https://mlflow.org/docs/latest/model-registry.html#api-workflow
-            mlflow.sklearn.log_model(
-                lr, "model", registered_model_name="ElasticnetWineModel"
-            )
-        else:
-            mlflow.sklearn.log_model(lr, "model")
+    main()
